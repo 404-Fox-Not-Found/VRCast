@@ -1,0 +1,26 @@
+# Build output
+/target/
+/dist/
+
+# Personal settings (vrcast.ini holds your tunnel token)
+vrcast.ini
+repo.txt
+
+# Logs
+*.log
+
+# Downloaded tools and partial downloads
+ffmpeg.exe
+cloudflared.exe
+ffmpeg.zip
+*.part
+
+# Left over from updates
+*.old
+*.new
+
+# Editor and Windows clutter
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

@@ -1,0 +1,14 @@
+[package]
+name = "vrcast"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+wasapi = "0.23"
+eframe = "0.29"
+chrono = "0.4"
+rfd = "0.15"
+
+[profile.release]
+strip = true
+lto = true
