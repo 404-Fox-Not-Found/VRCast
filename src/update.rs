@@ -3,7 +3,8 @@ use crate::{cmd, log, Res};
 use std::{env, fs, sync::Mutex, thread};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const REPO: Option<&str> = option_env!("VRCAST_REPO"); // "owner/name", set by build.ps1
+// build.ps1 -Repo overrides this, e.g. for a fork
+const REPO: &str = match option_env!("VRCAST_REPO") { Some(r) => r, None => "404-Fox-Not-Found/VRCast" };
 
 pub static MESSAGE: Mutex<String> = Mutex::new(String::new());
 pub static FOUND: Mutex<Option<String>> = Mutex::new(None);
@@ -23,7 +24,7 @@ fn curl(args: &[&str]) -> Res<String> {
 }
 
 fn run(install: bool) -> Res<()> {
-    let repo = REPO.filter(|r| !r.is_empty()).ok_or("this build has no GitHub repo set")?;
+    let repo = REPO;
     // /releases/latest redirects to /releases/tag/vX.Y.Z
     let url = curl(&["-I", "-o", "NUL", "-w", "%{url_effective}",
         &format!("https://github.com/{repo}/releases/latest")])?;

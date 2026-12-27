@@ -5,7 +5,7 @@ Set-Location $PSScriptRoot
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw "Install Rust from https://rustup.rs first." }
 if ($Repo) { Set-Content repo.txt $Repo } elseif (Test-Path repo.txt) { $Repo = (Get-Content repo.txt -Raw).Trim() }
-if (-not $Repo) { Write-Warning "No -Repo given, so this build cannot update itself." }
+if (-not $Repo) { $Repo = "404-Fox-Not-Found/VRCast" }
 
 $toml = Get-Content Cargo.toml -Raw
 if ($Version) {

@@ -66,13 +66,19 @@ fn logged(name: &str) -> Command {
 
 
 #[derive(Default, Clone, PartialEq)]
-struct Config { app: String, image: String, mode: String, token: String, host: String, port: u16, look: viz::Look, logo: String, messages: [String; 5], selected: usize, minutes: u32, after: usize, auto_update: bool }
+struct Config { app: String, image: String, mode: String, token: String, host: String, port: u16, look: viz::Look, logo: String, messages: [String; 5], selected: usize, minutes: u32, after: usize, auto_update: bool, retro: String, styles: [Style; 5] }
+
+#[derive(Default, Clone, PartialEq)]
+struct Style { color: [u8; 3], font: usize, size: u32 }
+
+const FONTS: [(&str, &str); 5] = [("Arial", "arialbd.ttf"), ("Impact", "impact.ttf"), ("Comic Sans", "comicbd.ttf"),
+    ("Consolas", "consolab.ttf"), ("Times", "timesbd.ttf")];
 
 // ---- Settings live in vrcast.ini next to the exe ----
 fn ini_path() -> Res<PathBuf> { Ok(env::current_exe()?.with_file_name("vrcast.ini")) }
 
 fn load() -> Res<Config> {
-    let mut c = Config { mode: "4".into(), port: 8787, minutes: 5, auto_update: true,
+    let mut c = Config { mode: "4".into(), port: 8787, retro: "off".into(), styles: std::array::from_fn(|_| Style { color: [255; 3], font: 0, size: 52 }), minutes: 5, auto_update: true,
         messages: ["We will be back in {x} minutes", "Starting in {x} minutes", "Taking a short break",
             "Thanks for listening!", "Requests are open"].map(String::from), ..Default::default() };
     let text = match fs::read_to_string(ini_path()?) {
@@ -103,10 +109,21 @@ fn load() -> Res<Config> {
             "logo" => c.logo = v.into(),
             "selected_message" => c.selected = v.parse().unwrap_or(0).min(5),
             "auto_update" => c.auto_update = v != "off",
+            "retro" => c.retro = v.to_lowercase(),
             "after_timer" => c.after = v.parse().unwrap_or(0).min(5),
             "minutes" => c.minutes = v.parse().unwrap_or(5),
+            k if k.starts_with("style") => {
+                let n: usize = k[5..].parse().unwrap_or(0);
+                let p: Vec<&str> = v.split(',').collect();
+                if (1..=5).contains(&n) && p.len() == 3 {
+                    let rgb = u32::from_str_radix(p[0].trim_start_matches('#'), 16).unwrap_or(0xFFFFFF).to_be_bytes();
+                    c.styles[n - 1] = Style { color: [rgb[1], rgb[2], rgb[3]],
+                        font: FONTS.iter().position(|f| f.0 == p[1]).unwrap_or(0),
+                        size: p[2].parse().unwrap_or(52).clamp(20, 120) };
+                }
+            }
             k => if let Some(n) = k.strip_prefix("message").and_then(|n| n.parse::<usize>().ok()) {
-                if (1..=5).contains(&n) { c.messages[n - 1] = v.into(); }
+                if (1..=5).contains(&n) { c.messages[n - 1] = v.replace("\\n", "\n"); }
             }
         }
     }
@@ -142,7 +159,12 @@ host={}
         c.logo, c.selected, c.minutes);
     text += &format!("; message shown when the timer ends, 0 = none\nafter_timer={}\n", c.after);
     text += &format!("; on = download new versions at startup\nauto_update={}\n", if c.auto_update { "on" } else { "off" });
-    for (i, m) in c.messages.iter().enumerate() { text += &format!("message{}={m}\n", i + 1); }
+    text += &format!("; off, crt or vhs (4:3 retro look)\nretro={}\n", c.retro);
+    for (i, m) in c.messages.iter().enumerate() { text += &format!("message{}={}\n", i + 1, m.replace('\n', "\\n")); }
+    for (i, st) in c.styles.iter().enumerate() {
+        let [r, g, b] = st.color;
+        text += &format!("style{}=#{r:02X}{g:02X}{b:02X},{},{}\n", i + 1, FONTS[st.font].0, st.size);
+    }
     fs::write(ini_path()?, text.replace('\n', "\r\n"))?;
     Ok(())
 }
@@ -202,12 +224,12 @@ fn seconds_left() -> Option<u64> {
 
 fn clock(secs: u64) -> String { format!("{}:{:02}", secs / 60, secs % 60) }
 
-fn message(c: &Config) -> String {
+fn message(c: &Config) -> (usize, String) {
     let left = seconds_left();
     let index = if left == Some(0) { c.after } else { c.selected };
     let secs = left.unwrap_or(c.minutes as u64 * 60);
     let text = index.checked_sub(1).and_then(|i| c.messages.get(i));
-    text.map_or(" ".into(), |m| m.replace("{x}", &if left.is_some() { clock(secs) } else { c.minutes.to_string() }).replace("{t}", &clock(secs)) + " ")
+    (index, text.map_or(" ".into(), |m| m.replace("{x}", &if left.is_some() { clock(secs) } else { c.minutes.to_string() }).replace("{t}", &clock(secs)) + " "))
 }
 
 fn stream_dir(port: u16) -> PathBuf { env::temp_dir().join(format!("vrcast-{port}")) }
@@ -215,8 +237,12 @@ fn stream_dir(port: u16) -> PathBuf { env::temp_dir().join(format!("vrcast-{port
 // Swap the file in whole, so FFmpeg never reads a half-written one.
 fn write_message(c: &Config) -> std::io::Result<()> {
     let dir = stream_dir(c.port);
-    fs::write(dir.join("msg.tmp"), message(c))?;
-    fs::rename(dir.join("msg.tmp"), dir.join("msg.txt"))
+    let (index, text) = message(c);
+    for n in 1..=5 {
+        fs::write(dir.join("msg.tmp"), if n == index { text.as_str() } else { " " })?;
+        fs::rename(dir.join("msg.tmp"), dir.join(format!("msg{n}.txt")))?;
+    }
+    Ok(())
 }
 
 fn start_ffmpeg(c: &Config, dir: &Path) -> Res<Child> {
@@ -224,6 +250,12 @@ fn start_ffmpeg(c: &Config, dir: &Path) -> Res<Child> {
     ff.args(["-loglevel", "error", "-y"]);
     let windows = env::var("WINDIR").unwrap_or("C:\\Windows".into());
     fs::copy(Path::new(&windows).join("Fonts").join("arialbd.ttf"), dir.join("font.ttf"))?;
+    for (i, (_, file)) in FONTS.iter().enumerate() {
+        let fonts = Path::new(&windows).join("Fonts");
+        if fs::copy(fonts.join(file), dir.join(format!("font{i}.ttf"))).is_err() {
+            fs::copy(fonts.join("arialbd.ttf"), dir.join(format!("font{i}.ttf")))?;
+        }
+    }
     write_message(c)?;
     ff.current_dir(dir);
     if c.image.is_empty() {
@@ -248,9 +280,29 @@ fn start_ffmpeg(c: &Config, dir: &Path) -> Res<Child> {
         ff.args(["-loop", "1", "-i"]).arg(std::path::absolute(&c.logo)?);
         logo = "[m];[3:v]scale=200:200:force_original_aspect_ratio=decrease,format=rgba[logo];[m][logo]overlay=W-w-24:24";
     }
-    let text = "drawtext=fontfile=font.ttf:textfile=msg.txt:reload=1:expansion=none:fontsize=52:fontcolor=white:borderw=4:bordercolor=black:x=(w-text_w)/2:y=(h-text_h)/2";
+    let text = c.styles.iter().enumerate().map(|(i, st)| {
+        let [r, g, b] = st.color;
+        let size = if c.retro == "off" { st.size } else { st.size * 3 / 4 };
+        format!("drawtext=fontfile=font{}.ttf:textfile=msg{}.txt:reload=1:expansion=none:fontsize={size}:fontcolor=0x{r:02X}{g:02X}{b:02X}:\
+            borderw=4:bordercolor=black:text_align=C:x=(w-text_w)/2:y=(h-text_h)/2", st.font, i + 1)
+    }).collect::<Vec<_>>().join(",");
     let bg = "[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30";
     let graph = format!("{bg}[bg];[1:v]scale=1280:720:flags=neighbor[fx];[bg][fx]overlay=0:0{logo},{text},format=yuv420p[v]");
+    // Retro looks: build the whole picture at 4:3, age it, then add black side bars.
+    let effects = match c.retro.as_str() {
+        "crt" => Some("rgbashift=rh=2:bh=-2,gblur=sigma=0.6,lenscorrection=k1=0.06:k2=0.04,drawgrid=w=2000:h=4:t=2:c=black@0.45,vignette=PI/4.5,noise=alls=6:allf=t"),
+        "vhs" => Some("scale=640:480,scale=960:720,chromashift=cbh=4:crh=-3,eq=saturation=1.3:contrast=0.93:brightness=0.02,\
+            MESSAGES,noise=alls=12:allf=t+u,drawgrid=w=2000:h=4:t=1:c=black@0.2,drawtext=fontfile=font.ttf:text=PLAY:x=50:y=40:fontsize=36:fontcolor=white"),
+        _ => None,
+    };
+    let graph = match effects {
+        Some(fx) => if fx.contains("MESSAGES") { graph.replacen(&format!(",{text}"), "", 1) } else { graph }
+            .replace("force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2",
+                "force_original_aspect_ratio=increase,crop=960:720")
+            .replace("scale=1280:720", "scale=960:720")
+            .replace(",format=yuv420p[v]", &format!(",{},pad=1280:720:160:0,format=yuv420p[v]", fx.replace("MESSAGES", &text))),
+        None => graph,
+    };
     // Split off a small, low frame rate copy of the picture for the in-app preview.
     let graph = format!("{};[full]split[v][p];[p]fps=10,scale=640:360[pv]", graph.replacen("[v]", "[full]", 1));
     ff.args(["-filter_complex", &graph, "-map", "[v]", "-map", "2:a",
@@ -324,8 +376,9 @@ fn start_tunnel(c: &Config) -> Res<Option<Child>> {
 
 // Capture the app and feed ffmpeg. Loopback sends nothing while the app is quiet,
 // so gaps are filled with silence to keep the stream alive.
-fn pump(pid: u32, ffmpeg: &mut Child, config: &Config, tunnel: &mut Option<Child>) -> Res<()> {
+fn pump(pid: u32, ffmpeg: &mut Child, config: &Config, tunnel: &mut Option<Child>) -> Res<bool> { // true = restart FFmpeg
     let mut online = false;
+    let mut pending: Option<((String, [Style; 5]), Instant)> = None;
     let mut pipe = ffmpeg.stdin.take().ok_or("no ffmpeg input")?;
     initialize_mta().ok()?;
     let format = WaveFormat::new(32, 32, &SampleType::Float, 48000, 2, None);
@@ -346,7 +399,7 @@ fn pump(pid: u32, ffmpeg: &mut Child, config: &Config, tunnel: &mut Option<Child
 
     let mut queue = VecDeque::new();
     let (start, mut frames) = (Instant::now(), 0u64);
-    let (mut checked, mut shown) = (Instant::now(), String::new());
+    let (mut checked, mut shown) = (Instant::now(), (usize::MAX, String::new()));
     while !STOP.load(SeqCst) {
         if checked.elapsed() >= Duration::from_millis(200) {
             checked = Instant::now();
@@ -364,6 +417,15 @@ fn pump(pid: u32, ffmpeg: &mut Child, config: &Config, tunnel: &mut Option<Child
             }
             let notice = NOTICE.lock().unwrap().clone();
             if let Some(c) = notice {
+                // Wait until the change settles, e.g. while dragging in the color picker.
+                let look = (c.retro.clone(), c.styles.clone());
+                if online || wanted || look == (config.retro.clone(), config.styles.clone()) {
+                    pending = None;
+                } else if pending.as_ref().map(|p| &p.0) != Some(&look) {
+                    pending = Some((look, Instant::now()));
+                } else if pending.as_ref().is_some_and(|p| p.1.elapsed() >= Duration::from_millis(700)) {
+                    return Ok(true);
+                }
                 let text = message(&c);
                 if text != shown && write_message(&c).is_ok() { shown = text; }
             }
@@ -391,7 +453,7 @@ fn pump(pid: u32, ffmpeg: &mut Child, config: &Config, tunnel: &mut Option<Child
         }
         tx.send(chunk).map_err(|_| "ffmpeg stopped (open the log)")?;
     }
-    Ok(())
+    Ok(false)
 }
 
 // The server thread lives as long as the program, so it is only started once per port.
@@ -418,12 +480,20 @@ fn stream(c: Config) -> Res<()> {
     }
     drop(serving);
 
-    let mut ffmpeg = start_ffmpeg(&c, &dir)?;
-    status("Previewing (not live)");
+    let mut c = c;
     let mut tunnel = None;
-    let result = pump(pid, &mut ffmpeg, &c, &mut tunnel);
+    let result = loop {
+        let mut ffmpeg = match start_ffmpeg(&c, &dir) { Ok(f) => f, Err(e) => break Err(e) };
+        status(if LIVE.load(SeqCst) { "LIVE" } else { "Previewing (not live)" });
+        let outcome = pump(pid, &mut ffmpeg, &c, &mut tunnel);
+        let _ = ffmpeg.kill();
+        let _ = ffmpeg.wait();
+        match outcome {
+            Ok(true) => if let Some(new) = NOTICE.lock().unwrap().clone() { c = new; },
+            other => break other.map(|_| ()),
+        }
+    };
     LIVE.store(false, SeqCst);
-    let _ = ffmpeg.kill();
     if let Some(t) = tunnel.as_mut() { let _ = t.kill(); }
     result
 }
@@ -460,7 +530,7 @@ const STYLES: [(&str, &str); 5] = [("bars", "Spectrum bars"), ("wave", "Oscillos
 const MODES: [(&str, &str); 5] = [("1", "Local / LAN"), ("2", "Tailscale (tailnet only)"),
     ("3", "Tailscale Funnel (public)"), ("4", "Cloudflare quick tunnel"), ("5", "Cloudflare named tunnel")];
 
-struct App { c: Config, apps: Vec<String>, job: Option<thread::JoinHandle<()>>, streaming: bool, preview: Option<egui::TextureHandle>, saved: Config }
+struct App { c: Config, apps: Vec<String>, job: Option<thread::JoinHandle<()>>, streaming: bool, preview: Option<egui::TextureHandle>, saved: Config, tab: usize }
 
 fn list_apps() -> Vec<String> {
     powershell("Get-Process | ?{$_.MainWindowTitle} | %{$_.ProcessName + '.exe'} | sort -Unique")
@@ -494,7 +564,38 @@ impl eframe::App for App {
         egui::SidePanel::left("settings").exact_width(430.0).show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.spacing_mut().text_edit_width = 210.0;
-            ui.add_enabled_ui(!busy, |ui| {
+            ui.separator();
+            let label = if live { "Stop preview" } else { "Start preview" };
+            let button = egui::Button::new(egui::RichText::new(label).size(18.0)).min_size(egui::vec2(ui.available_width(), 40.0));
+            if ui.add_enabled(live || !busy, button).clicked() {
+                if live {
+                    STOP.store(true, SeqCst);
+                } else {
+                    self.c.image = self.c.image.trim().trim_matches('"').to_string();
+                    URL.lock().unwrap().clear();
+                    *PREVIEW.lock().unwrap() = None;
+                    self.preview = None;
+                    match self.save_changes() {
+                        Ok(()) => {
+                            let c = self.c.clone();
+                            status("Starting...");
+                            self.streaming = true;
+                            self.spawn(move || stream(c), "Stopped");
+                        }
+                        Err(e) => status(format!("Could not save: {e}")),
+                    }
+                }
+            }
+            ui.label(STATUS.lock().unwrap().as_str());
+            ui.separator();
+            ui.horizontal(|ui| {
+                for (n, name) in ["Setup", "Messages", "Visuals", "Advanced", "About"].iter().enumerate() {
+                    ui.selectable_value(&mut self.tab, n, *name);
+                }
+            });
+            ui.separator();
+            match self.tab {
+                0 => { ui.add_enabled_ui(!busy, |ui| {
                 ui.heading("1. What to stream");
                 ui.horizontal(|ui| {
                     ui.text_edit_singleline(&mut self.c.app).on_hover_text("Program name, e.g. spotify.exe");
@@ -534,21 +635,25 @@ impl eframe::App for App {
                     ui.label("Public hostname");
                     ui.text_edit_singleline(&mut self.c.host);
                 }
-                ui.collapsing("Advanced", |ui| {
-                    ui.add(egui::DragValue::new(&mut self.c.port).prefix("Port "));
-                    if ui.button("Download tools").clicked() {
-                        self.streaming = false;
-                        self.spawn(download, "Tools ready");
-                    }
-                });
-            });
+                }); }
+                1 => {
             ui.heading("On-screen message (live)");
             ui.radio_value(&mut self.c.selected, 0, "None");
-            for (i, m) in self.c.messages.iter_mut().enumerate() {
+            let off_air = !LIVE.load(SeqCst);
+            for i in 0..5 {
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut self.c.selected, i + 1, "");
-                    ui.add(egui::TextEdit::singleline(m).char_limit(40).desired_width(320.0));
+                    ui.add(egui::TextEdit::multiline(&mut self.c.messages[i]).char_limit(120).desired_rows(1).desired_width(320.0));
                 });
+                let st = &mut self.c.styles[i];
+                ui.add_enabled_ui(off_air, |ui| ui.horizontal(|ui| {
+                    ui.add_space(30.0);
+                    ui.color_edit_button_srgb(&mut st.color);
+                    egui::ComboBox::from_id_salt(i).selected_text(FONTS[st.font].0).show_ui(ui, |ui| {
+                        for (n, (name, _)) in FONTS.iter().enumerate() { ui.selectable_value(&mut st.font, n, *name); }
+                    });
+                    ui.add(egui::DragValue::new(&mut st.size).range(20..=120).prefix("Size "));
+                }));
             }
             ui.add(egui::Slider::new(&mut self.c.minutes, 1..=60).text("minutes"));
             ui.horizontal(|ui| {
@@ -565,7 +670,14 @@ impl eframe::App for App {
             egui::ComboBox::from_label("When the timer ends").selected_text(name(self.c.after)).show_ui(ui, |ui| {
                 for n in 0..=5 { ui.selectable_value(&mut self.c.after, n, name(n)); }
             });
-            *NOTICE.lock().unwrap() = Some(self.c.clone());
+                        ui.separator();
+                }
+                2 => {
+            ui.add_enabled_ui(!LIVE.load(SeqCst), |ui| {
+                egui::ComboBox::from_label("Retro filter (4:3)").selected_text(self.c.retro.to_uppercase()).show_ui(ui, |ui| {
+                    for id in ["off", "crt", "vhs"] { ui.selectable_value(&mut self.c.retro, id.to_string(), id.to_uppercase()); }
+                });
+            });
             ui.separator();
             ui.heading("Visualizer (live)");
             let look = &mut self.c.look;
@@ -583,30 +695,15 @@ impl eframe::App for App {
                 }
                 ui.checkbox(&mut look.cycle, "Slowly cycle colors");
             });
-            *viz::LOOK.lock().unwrap() = Some(look.clone());
-            ui.separator();
-            let label = if live { "Stop preview" } else { "Start preview" };
-            let button = egui::Button::new(egui::RichText::new(label).size(18.0)).min_size(egui::vec2(ui.available_width(), 40.0));
-            if ui.add_enabled(live || !busy, button).clicked() {
-                if live {
-                    STOP.store(true, SeqCst);
-                } else {
-                    self.c.image = self.c.image.trim().trim_matches('"').to_string();
-                    URL.lock().unwrap().clear();
-                    *PREVIEW.lock().unwrap() = None;
-                    self.preview = None;
-                    match self.save_changes() {
-                        Ok(()) => {
-                            let c = self.c.clone();
-                            status("Starting...");
-                            self.streaming = true;
-                            self.spawn(move || stream(c), "Stopped");
+                            }
+                3 => {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.add(egui::DragValue::new(&mut self.c.port).prefix("Port "));
+                        if ui.button("Download tools").clicked() {
+                            self.streaming = false;
+                            self.spawn(download, "Tools ready");
                         }
-                        Err(e) => status(format!("Could not save: {e}")),
-                    }
-                }
-            }
-            ui.label(STATUS.lock().unwrap().as_str());
+                    });
             ui.separator();
             ui.label(format!("Version {}  {}", update::VERSION, update::MESSAGE.lock().unwrap()));
             ui.checkbox(&mut self.c.auto_update, "Install updates automatically");
@@ -618,6 +715,23 @@ impl eframe::App for App {
             if ui.button("Open log").clicked() {
                 if let Some((path, _)) = LOG.get() { let _ = Command::new("notepad").arg(path).spawn(); }
             }
+                }
+                _ => {
+                    ui.heading(format!("VRCast {}", update::VERSION));
+                    ui.label("Streams one app’s audio, with a background and visualizer, to VRChat video players.");
+                    ui.add_space(8.0);
+                    let home = "https://github.com/404-Fox-Not-Found/VRCast";
+                    ui.hyperlink_to("Project page on GitHub", home);
+                    ui.hyperlink_to("Download the latest release", format!("{home}/releases/latest"));
+                    ui.hyperlink_to("Report a problem", format!("{home}/issues"));
+                    ui.add_space(8.0);
+                    ui.label("Released under the MIT License.");
+                    ui.label("Uses FFmpeg, cloudflared and Tailscale, which have their own licenses.");
+                }
+            }
+            // Runs whichever tab is open.
+            *NOTICE.lock().unwrap() = Some(self.c.clone());
+            *viz::LOOK.lock().unwrap() = Some(self.c.look.clone());
         }));
         egui::CentralPanel::default().show(ctx, |ui| {
             let on_air = LIVE.load(SeqCst);
@@ -671,9 +785,9 @@ fn run_app() -> Res<()> {
     let saved = c.clone();
     update::cleanup();
     update::check(c.auto_update);
-    let app = App { c, apps: list_apps(), job: None, streaming: false, preview: None, saved };
+    let app = App { c, apps: list_apps(), job: None, streaming: false, preview: None, saved, tab: 0 };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 720.0]).with_min_inner_size([800.0, 500.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 720.0]).with_min_inner_size([900.0, 600.0]).with_maximized(true),
         ..Default::default()
     };
     eframe::run_native("vrcast", options, Box::new(|_| Ok(Box::new(app))))?;
