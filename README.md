@@ -10,7 +10,7 @@ A portable Windows app that streams one program’s audio, with a background and
 - Five on-screen messages (color, font, size, multiple lines) with a countdown timer
 - CRT and VHS filters in 4:3
 - Private preview before going live
-- Sharing over LAN, Tailscale or Cloudflare Tunnel
+- Sharing over LAN, Tailscale, Cloudflare Tunnel or VRCDN
 - Self-update from GitHub releases
 
 ## How it works
@@ -22,7 +22,7 @@ background, logo, message ──────────────────
                                    VRChat ◄── tunnel ◄── built-in web server
 ```
 
-FFmpeg encodes 720p, 30 fps H.264 with AAC audio into short HLS segments. vrcast serves them, but only while you are live.
+FFmpeg encodes 720p, 30 fps H.264 with AAC audio into short HLS segments, with bursts held under 3500 kb/s. vrcast serves them, but only while you are live.
 
 ## Requirements
 
@@ -46,6 +46,7 @@ Viewers need **Allow Untrusted URLs** enabled. Public instances also require the
 | Tailscale Funnel | Anyone with the link |
 | Cloudflare quick tunnel | Anyone with the link; it changes every time |
 | Cloudflare named tunnel | Anyone with your hostname; needs a tunnel token |
+| VRCDN | Your VRCDN viewers; needs a VRCDN account, stream key and stream name |
 
 ## Controls
 

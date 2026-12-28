@@ -66,7 +66,7 @@ fn logged(name: &str) -> Command {
 
 
 #[derive(Default, Clone, PartialEq)]
-struct Config { app: String, image: String, mode: String, token: String, host: String, port: u16, look: viz::Look, logo: String, messages: [String; 5], selected: usize, minutes: u32, after: usize, auto_update: bool, retro: String, styles: [Style; 5] }
+struct Config { app: String, image: String, mode: String, token: String, host: String, port: u16, look: viz::Look, logo: String, messages: [String; 5], selected: usize, minutes: u32, after: usize, auto_update: bool, retro: String, styles: [Style; 5], cdn_key: String, cdn_name: String }
 
 #[derive(Default, Clone, PartialEq)]
 struct Style { color: [u8; 3], font: usize, size: u32 }
@@ -110,6 +110,8 @@ fn load() -> Res<Config> {
             "selected_message" => c.selected = v.parse().unwrap_or(0).min(5),
             "auto_update" => c.auto_update = v != "off",
             "retro" => c.retro = v.to_lowercase(),
+            "vrcdn_key" => c.cdn_key = v.into(),
+            "vrcdn_name" => c.cdn_name = v.into(),
             "after_timer" => c.after = v.parse().unwrap_or(0).min(5),
             "minutes" => c.minutes = v.parse().unwrap_or(5),
             k if k.starts_with("style") => {
@@ -147,7 +149,7 @@ opacity={}
 darken={}
 color_seed={}
 color_cycle={}
-; 1=Local/LAN  2=Tailscale  3=Tailscale Funnel  4=Cloudflare quick  5=Cloudflare named
+; 1=Local/LAN  2=Tailscale  3=Tailscale Funnel  4=Cloudflare quick  5=Cloudflare named  6=VRCDN
 mode={}
 port={}
 ; only for mode 5. Keep the token private
@@ -160,6 +162,7 @@ host={}
     text += &format!("; message shown when the timer ends, 0 = none\nafter_timer={}\n", c.after);
     text += &format!("; on = download new versions at startup\nauto_update={}\n", if c.auto_update { "on" } else { "off" });
     text += &format!("; off, crt or vhs (4:3 retro look)\nretro={}\n", c.retro);
+    text += &format!("; only for mode 6. Keep the stream key private\nvrcdn_key={}\nvrcdn_name={}\n", c.cdn_key, c.cdn_name);
     for (i, m) in c.messages.iter().enumerate() { text += &format!("message{}={}\n", i + 1, m.replace('\n', "\\n")); }
     for (i, st) in c.styles.iter().enumerate() {
         let [r, g, b] = st.color;
@@ -306,12 +309,20 @@ fn start_ffmpeg(c: &Config, dir: &Path) -> Res<Child> {
     // Split off a small, low frame rate copy of the picture for the in-app preview.
     let graph = format!("{};[full]split[v][p];[p]fps=10,scale=640:360[pv]", graph.replacen("[v]", "[full]", 1));
     ff.args(["-filter_complex", &graph, "-map", "[v]", "-map", "2:a",
-        "-c:v", "libx264", "-preset", "veryfast", "-b:v", "1500k", "-maxrate", "2000k", "-bufsize", "3000k",
+        "-c:v", "libx264", "-preset", "veryfast", "-b:v", "1500k", "-maxrate", "2400k", "-bufsize", "700k", // keeps short bursts under 3500 kb/s with audio
         "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
         "-c:a", "aac", "-b:a", "192k",
-        "-f", "hls", "-hls_time", "2", "-hls_list_size", "6",
-        "-hls_flags", "delete_segments+independent_segments"]);
-    ff.arg(dir.join("live.m3u8"));
+        ]);
+    // FFmpeg runs inside the stream folder, so plain file names work.
+    if c.mode == "6" {
+        // UDP never blocks, so this costs nothing until the relay starts listening.
+        ff.args(["-f", "tee", &format!(
+            "[f=hls:hls_time=2:hls_list_size=6:hls_flags=delete_segments+independent_segments]live.m3u8|[f=mpegts:onfail=ignore]udp://127.0.0.1:{}?pkt_size=1316", c.port)]);
+    } else {
+        ff.args(["-f", "hls", "-hls_time", "2", "-hls_list_size", "6",
+            "-hls_flags", "delete_segments+independent_segments", "live.m3u8"]);
+    }
+    
     ff.args(["-map", "[pv]", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
     let mut child = ff.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     let mut out = child.stdout.take().ok_or("no preview output")?;
@@ -366,6 +377,34 @@ fn start_tunnel(c: &Config) -> Res<Option<Child>> {
             Some(logged("cloudflared").args(["tunnel", "run"])
                 .env("TUNNEL_TOKEN", &c.token).spawn()?)
         }
+        "6" => {
+            // Also accept the whole rtmp://.../live/KEY address pasted into the key box.
+            let key = c.cdn_key.trim().trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+            let name = c.cdn_name.trim();
+            if key.is_empty() || name.is_empty() { return Err("Enter your VRCDN stream key and stream name".into()); }
+            log("Connecting to rtmp://ingest.vrcdn.live/live");
+            let input = format!("udp://127.0.0.1:{port}?fifo_size=1000000&overrun_nonfatal=1");
+            let mut child = cmd("ffmpeg").args(["-loglevel", "warning", "-nostats", "-progress", "pipe:2", "-i", &input,
+                    "-c", "copy", "-f", "flv", &format!("rtmp://ingest.vrcdn.live/live/{key}")])
+                .stderr(Stdio::piped()).spawn()?;
+            let output = BufReader::new(child.stderr.take().ok_or("no FFmpeg output")?);
+            // FFmpeg errors can include the address, so hide the key before logging.
+            thread::spawn(move || {
+                let mut sending = false;
+                for line in output.lines().map_while(Result::ok) {
+                    if let Some(size) = line.strip_prefix("total_size=") {
+                        if !sending && size.parse::<u64>().is_ok_and(|n| n > 100_000) {
+                            sending = true;
+                            status("LIVE, sending to VRCDN");
+                        }
+                    } else if line.split_once('=').map_or(true, |(k, _)| k.contains(' ')) {
+                        log(&line.replace(&key, "<stream key>")); // skip the other progress lines
+                    }
+                }
+            });
+            *URL.lock().unwrap() = format!("rtspt://stream.vrcdn.live/live/{name}\nhttps://stream.vrcdn.live/live/{name}.live.ts");
+            Some(child)
+        }
         _ => {
             announce(&format!("http://127.0.0.1:{port}"));
             None
@@ -414,6 +453,12 @@ fn pump(pid: u32, ffmpeg: &mut Child, config: &Config, tunnel: &mut Option<Child
                 if let Some(mut t) = tunnel.take() { let _ = t.kill(); }
                 online = false;
                 status("Previewing (not live)");
+            }
+            if online && tunnel.as_mut().is_some_and(|t| !matches!(t.try_wait(), Ok(None))) {
+                *tunnel = None;
+                online = false;
+                LIVE.store(false, SeqCst);
+                status("The connection stopped, so you are off air. Open the log");
             }
             let notice = NOTICE.lock().unwrap().clone();
             if let Some(c) = notice {
@@ -527,8 +572,9 @@ fn download() -> Res<()> {
 const STYLES: [(&str, &str); 5] = [("bars", "Spectrum bars"), ("wave", "Oscilloscope"),
     ("scope", "Vectorscope"), ("spectrum", "Fire spectrogram"), ("off", "Off")];
 
-const MODES: [(&str, &str); 5] = [("1", "Local / LAN"), ("2", "Tailscale (tailnet only)"),
-    ("3", "Tailscale Funnel (public)"), ("4", "Cloudflare quick tunnel"), ("5", "Cloudflare named tunnel")];
+const MODES: [(&str, &str); 6] = [("1", "Local / LAN"), ("2", "Tailscale (tailnet only)"),
+    ("3", "Tailscale Funnel (public)"), ("4", "Cloudflare quick tunnel"), ("5", "Cloudflare named tunnel"),
+    ("6", "VRCDN (your own account)")];
 
 struct App { c: Config, apps: Vec<String>, job: Option<thread::JoinHandle<()>>, streaming: bool, preview: Option<egui::TextureHandle>, saved: Config, tab: usize }
 
@@ -629,6 +675,12 @@ impl eframe::App for App {
                 });
                 ui.heading("3. Who can watch");
                 for (id, name) in MODES { ui.radio_value(&mut self.c.mode, id.to_string(), name); }
+                if self.c.mode == "6" {
+                    ui.label("VRCDN stream key");
+                    ui.add(egui::TextEdit::singleline(&mut self.c.cdn_key).password(true));
+                    ui.label("VRCDN stream name (the last part of your viewer link)");
+                    ui.text_edit_singleline(&mut self.c.cdn_name);
+                }
                 if self.c.mode == "5" {
                     ui.label("Tunnel token");
                     ui.add(egui::TextEdit::singleline(&mut self.c.token).password(true));
@@ -745,10 +797,13 @@ impl eframe::App for App {
             }
             let url = URL.lock().unwrap().clone();
             if on_air && !url.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Copy link").clicked() { ui.output_mut(|o| o.copied_text = url.clone()); }
-                    ui.monospace(&url);
-                });
+                for link in url.lines() {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Copy link").clicked() { ui.output_mut(|o| o.copied_text = link.to_string()); }
+                        let device = if link.starts_with("rtspt") { "PC: " } else if link.ends_with(".live.ts") { "Quest: " } else { "" };
+                        ui.monospace(format!("{device}{link}"));
+                    });
+                }
             }
             if let Some(rgb) = PREVIEW.lock().unwrap().take() {
                 let image = egui::ColorImage::from_rgb([640, 360], &rgb);
